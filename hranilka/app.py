@@ -3,13 +3,14 @@ qasync-цикл asyncio+Qt, показ главного окна. Вынесен
 main.py остался тонкой точкой входа (python main.py и PyInstaller)."""
 import asyncio
 import logging
+import os
 import sys
 import threading
 import traceback
 from logging.handlers import RotatingFileHandler
 
 import qasync
-from PySide6.QtCore import QMetaObject, Qt, QtMsgType, qInstallMessageHandler
+from PySide6.QtCore import QObject, Qt, QtMsgType, Signal, Slot, qInstallMessageHandler
 from PySide6.QtGui import QIcon, QImageReader
 from PySide6.QtWidgets import QApplication, QMessageBox
 
@@ -18,12 +19,14 @@ from hranilka.core import diagnostics
 from hranilka.core.paths import BASE_DIR, RESOURCE_DIR
 from hranilka.services import update_install
 from hranilka.ui.main_window import MainWindow
+from hranilka.ui import screens
 from hranilka.ui.retro_style import RetroStyle
 
 
 LOG_FILE_NAME = "hranilka.log"
 _LOG_FORMAT = "%(asctime)s [%(levelname)s] %(name)s: %(message)s"
 _handling_error = False
+_error_relay = None
 _QT_LOG_LEVELS = {
     QtMsgType.QtInfoMsg: logging.INFO,
     QtMsgType.QtWarningMsg: logging.WARNING,
@@ -61,6 +64,18 @@ def setup_logging(log_dir=None) -> None:
     root.addHandler(fh)
 
 
+class _ErrorRelay(QObject):
+    requested = Signal(str)
+
+    def __init__(self, app):
+        super().__init__(app)
+        self.requested.connect(self.show_error, Qt.QueuedConnection)
+
+    @Slot(str)
+    def show_error(self, message):
+        _show_error(message)
+
+
 def _report_uncaught(exc_type, exc, tb) -> None:
     """Залогировать необработанное исключение и показать диалог."""
     if issubclass(exc_type, (KeyboardInterrupt, SystemExit)):
@@ -74,15 +89,18 @@ def _report_uncaught(exc_type, exc, tb) -> None:
                f"{LOG_FILE_NAME} (рядом с программой).")
     if threading.current_thread() is not threading.main_thread():
         # Виджеты нельзя создавать вне GUI-потока: показываем диалог в нём.
-        QMetaObject.invokeMethod(
-            app, lambda: _show_error(message), Qt.ConnectionType.QueuedConnection)
+        if _error_relay is not None:
+            try:
+                _error_relay.requested.emit(message)
+            except RuntimeError:
+                pass  # QApplication уже уничтожено, исключение записано выше.
         return
     _show_error(message)
 
 
 def _show_error(message: str) -> None:
     global _handling_error
-    if _handling_error:
+    if _handling_error or QApplication.closingDown() or screens.primary_screen() is None:
         return
     _handling_error = True
     try:
@@ -106,8 +124,8 @@ def main() -> int:
     install_excepthooks()
     diagnostics.install_hooks()
     qInstallMessageHandler(_on_qt_message)
-    logging.info("Хранилка %s, Python %s, сборка: %s", __version__,
-                 sys.version.split()[0], bool(getattr(sys, "frozen", False)))
+    logging.info("Хранилка %s, Python %s, PID %d, сборка: %s", __version__,
+                 sys.version.split()[0], os.getpid(), bool(getattr(sys, "frozen", False)))
     try:
         exit_code = _run()
         logging.info("Завершение, код %s", exit_code)
@@ -123,7 +141,9 @@ def main() -> int:
 
 
 def _run() -> int:
+    global _error_relay
     app = QApplication(sys.argv)
+    _error_relay = _ErrorRelay(app)
     app.setStyle(RetroStyle("Fusion"))
 
     app_icon = QIcon()
@@ -152,6 +172,11 @@ def _run() -> int:
     update_install.confirm_startup(sys.argv)
     diagnostics.startup_stage("создание главного окна")
     window = MainWindow()
+    if screens.primary_screen() is None:
+        diagnostics.pause_watchdog()
+        if not window._screens.wait_until_available():
+            window.close()
+            return 0
     window.show()
     window.register_session_notifications()
     diagnostics.startup_finished()

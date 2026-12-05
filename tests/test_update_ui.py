@@ -100,12 +100,13 @@ def test_dialog_success_emits_install_ready(dialog, monkeypatch, tmp_path):
     assert got == [staged]
 
 
-def test_dialog_cancel_discards_late_result(dialog, monkeypatch, tmp_path):
+@pytest.mark.parametrize("close", ["reject", "force_close"])
+def test_dialog_cancel_discards_late_result(dialog, tmp_path, close):
     path = tmp_path / "x"
     path.write_bytes(b"1")
     got = []
     dialog.install_ready.connect(got.append)
-    dialog.reject()
+    getattr(dialog, close)()
     dialog._on_done(StagedUpdate(path, "0", "9.0"))
     assert got == [] and not path.exists()
 
@@ -114,6 +115,7 @@ class Window(QWidget):
     def __init__(self, cfg):
         super().__init__()
         self.config = cfg
+        self._locking = self._unlocking = self._closing = False
         self.close_result = True
         self.messages = []
 
@@ -184,6 +186,62 @@ def test_manual_check_reports_up_to_date(window, monkeypatch):
     assert window.infos == [("Обновления", "Установлена последняя версия.")]
 
 
+def test_manual_result_after_settings_deleted(window):
+    from PySide6.QtCore import QEvent
+    parent = QWidget(window)
+    window.show()
+    window.controller._checking = True
+    window.controller.check_now(parent, lambda: pytest.fail("диалог уже закрыт"))
+    parent.deleteLater()
+    QCoreApplication.sendPostedEvents(parent, QEvent.DeferredDelete)
+    window.controller._on_checked(None, None)
+    assert window.infos == [("Обновления", "Установлена последняя версия.")]
+
+
+@pytest.mark.parametrize(("release", "error"), [(None, None), (None, "нет сети"), (RELEASE, None)])
+def test_result_waits_for_screen_and_unlock(window, monkeypatch, release, error):
+    controller = window.controller
+    window.show()
+    monkeypatch.setattr(uc.QApplication, "activeModalWidget", lambda: None)
+    controller._retry.setInterval(1)
+    with monkeypatch.context() as patch:
+        patch.setattr(uc.screens, "primary_screen", lambda: None)
+        controller._present(release, window, error)
+        assert controller._retry.isActive() and not window.infos and controller._dialog is None
+    window._unlocking = True
+    controller._show_result()
+    assert not window.infos and controller._dialog is None
+    window._unlocking = False
+    _pump(lambda: bool(window.infos) or controller._dialog is not None)
+    assert not controller._retry.isActive()
+    if release:
+        controller._dialog.reject()
+    else:
+        assert window.infos[0][1] == (error or "Установлена последняя версия.")
+
+
+def test_pending_result_dropped_on_close(window, monkeypatch):
+    window.show()
+    controller = window.controller
+    with monkeypatch.context() as patch:
+        patch.setattr(uc.screens, "primary_screen", lambda: None)
+        controller._present(None, window)
+    window._closing = True
+    controller._show_result()
+    assert controller._pending_result is None and not controller._retry.isActive() and not window.infos
+
+
+def test_repeated_release_windows_disposed(window, monkeypatch):
+    from PySide6.QtCore import QEvent
+    monkeypatch.setattr(uc.QApplication, "activeModalWidget", lambda: None)
+    window.show()
+    for _ in range(3):
+        window.controller._present(RELEASE, window)
+        window.controller._dialog.reject()
+        QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
+        assert len(window.findChildren(ud.UpdateDialog)) == 1
+
+
 def test_manual_check_reports_error(window, monkeypatch):
     def fail():
         raise UpdateError("нет сети")
@@ -231,6 +289,22 @@ def test_install_closes_window_and_quits(window, monkeypatch, tmp_path):
     window.controller._begin_install(staged)
     _pump(lambda: bool(quits))
     assert update_install._pending == staged
+
+
+@pytest.mark.parametrize("screen_available", [True, False])
+def test_install_preserves_blocking_modal(window, monkeypatch, tmp_path, screen_available):
+    from PySide6.QtWidgets import QDialog
+    other = QDialog(window)
+    other.open()
+    monkeypatch.setattr(uc.QApplication, "activeModalWidget", lambda: other)
+    parent = window
+    if not screen_available:
+        parent = other
+        monkeypatch.setattr(uc.screens, "primary_screen", lambda: None)
+    window.controller._begin_install(StagedUpdate(tmp_path / "x", "0", "9.0"), parent)
+    _pump(lambda: bool(window.messages))
+    assert update_install._pending is None and other.isVisible() and not window.infos
+    other.reject()
 
 
 def test_startup_failed_state_is_reported(window, monkeypatch):

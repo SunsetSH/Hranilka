@@ -95,6 +95,7 @@ class SettingsDialog(SettingsAppearanceMixin, SettingsSecurityMixin,
             self._setup_ui()
         except BaseException:
             config.end_preview()
+            self.deleteLater()
             raise
 
     def set_db_path(self, path: str):
@@ -205,15 +206,15 @@ class SettingsDialog(SettingsAppearanceMixin, SettingsSecurityMixin,
     def _fit_width_to_tabs(self):
         """Сузить окно до ширины одного ряда вкладок: ширина панели вкладок +
         поля тела диалога (14+14) + рамка dialogFrame (2+2)."""
-        limit = self._available_geometry().width()
-        width = min(self._tabs.one_row_width() + 14 + 14 + 2 + 2, limit)
+        area = self._available_geometry()
+        width = min(self._tabs.one_row_width() + 14 + 14 + 2 + 2, area.width())
         self.setMinimumWidth(width)
         self.resize(width, min(max(400, self.sizeHint().height()),
-                               self._max_height()))
+                               self._max_height(area)))
 
-    def _max_height(self):
+    def _max_height(self, area):
         """Страницы прокручиваются, поэтому окно не занимает весь экран."""
-        return int(super()._max_height() * _MAX_SCREEN_SHARE)
+        return int(area.height() * _MAX_SCREEN_SHARE)
 
     def _apply_group_fonts(self):
         """Шрифт заголовков групп через стили Qt применяет ненадёжно, поэтому

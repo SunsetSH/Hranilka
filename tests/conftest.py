@@ -32,7 +32,10 @@ def qapp():
     процессно-глобальный, поэтому важен порядок, а не место фикстуры."""
     from PySide6.QtWidgets import QApplication
     app = QApplication.instance() or QApplication([])
-    return app
+    yield app
+    if app.platformName() == "offscreen":
+        # Освобождаем тестовый QMimeData, пока живы Python и Qt.
+        app.clipboard().clear()
 
 
 @pytest.fixture

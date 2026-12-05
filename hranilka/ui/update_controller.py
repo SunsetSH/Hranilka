@@ -6,10 +6,11 @@ from typing import Callable, Optional
 
 from PySide6.QtCore import QObject, QTimer, Signal
 from PySide6.QtWidgets import QApplication
+from shiboken6 import isValid
 
 from hranilka.services import update_install, updater
 from hranilka.services.updater import ReleaseInfo, StagedUpdate, UpdateError
-from hranilka.ui import theme
+from hranilka.ui import screens, theme
 from hranilka.ui.dialogs.update_dialog import UpdateDialog
 
 logger = logging.getLogger(__name__)
@@ -28,6 +29,11 @@ class UpdateController(QObject):
         self._checking = False
         self._manual: Optional[tuple] = None     # (parent, on_done) ручной проверки
         self._dialog: Optional[UpdateDialog] = None
+        self._pending_result: Optional[tuple] = None
+        self._retry = QTimer(self)
+        self._retry.setSingleShot(True)
+        self._retry.setInterval(_MODAL_RETRY_MS)
+        self._retry.timeout.connect(self._show_result)
         self._checked.connect(self._on_checked)
 
     def on_startup(self) -> None:
@@ -44,14 +50,23 @@ class UpdateController(QObject):
             self._window.statusBar().showMessage(
                 "Программа обновлена.", _STATUS_MESSAGE_MS)
         elif state == "failed":
-            theme.themed_info(
-                self._window.config, self._window, "Обновление не выполнено",
+            self._notice(
+                "Обновление не выполнено",
                 "Обновление не установлено, программа осталась на прежней "
                 "версии. Данные не затронуты.\nПодробности — в hranilka.log.",
                 icon="warning")
 
+    def _notice(self, title: str, message: str, icon: str) -> None:
+        if (self._window._locking or self._window._unlocking or self._window._closing
+                or screens.primary_screen() is None or QApplication.activeModalWidget() is not None):
+            self._window.statusBar().showMessage(f"{title}. {message}", _STATUS_MESSAGE_MS)
+            return
+        theme.themed_info(self._window.config, self._window, title, message, icon=icon)
+
     def check_now(self, parent, on_done: Callable[[], None]) -> None:
         """Ручная проверка: результат показывается всегда, on_done — по концу."""
+        self._retry.stop()
+        self._pending_result = None
         self._manual = (parent, on_done)
         self._start_check()
 
@@ -73,7 +88,11 @@ class UpdateController(QObject):
         except Exception:                               # noqa: BLE001
             logger.exception("Сбой проверки обновлений")
             error = "Непредвиденная ошибка. Подробности — в логе."
-        self._checked.emit(release, error)
+        try:
+            self._checked.emit(release, error)
+        except RuntimeError:
+            if isValid(self):
+                raise
 
     def _on_checked(self, release: Optional[ReleaseInfo],
                     error: Optional[str]) -> None:
@@ -86,51 +105,68 @@ class UpdateController(QObject):
                 self._present(release, self._window)
             return
         parent, on_done = request
-        on_done()
-        parent = parent if parent.isVisible() else self._window
+        if isValid(parent):
+            on_done()
+        self._present(release, parent, error)
+
+    def _present(self, release: Optional[ReleaseInfo], parent, error: Optional[str] = None) -> None:
+        self._pending_result = (release, parent, error)
+        self._show_result()
+
+    def _show_result(self) -> None:
+        if self._pending_result is None:
+            return
+        self._retry.stop()
+        if self._window._closing or not self._window.isVisible():
+            self._pending_result = None
+            return
+        release, parent, error = self._pending_result
+        if not isValid(parent) or not parent.isVisible():
+            parent = self._window
+        modal = QApplication.activeModalWidget()
+        downloading = release is not None and self._dialog is not None and self._dialog.worker_alive()
+        if (self._window._locking or self._window._unlocking or screens.primary_screen() is None
+                or (modal is not None and modal is not parent) or downloading):
+            self._retry.start()
+            return
+        self._pending_result = None
         if error is not None:
             theme.themed_info(self._window.config, parent,
                               "Ошибка проверки обновлений", error)
-        elif release is None:
+            return
+        if release is None:
             theme.themed_info(self._window.config, parent, "Обновления",
                               "Установлена последняя версия.")
-        else:
-            self._present(release, parent)
-
-    def _present(self, release: ReleaseInfo, parent) -> None:
-        """Показать окно релиза. Фоновый результат ждёт, пока пользователь
-        закончит с другим модальным окном (разблокировка, настройки). Отменённая
-        загрузка должна завершиться: новая пишет в те же файлы."""
-        if not self._window.isVisible():
-            return                          # программа закрывается
-        modal = QApplication.activeModalWidget()
-        previous_alive = self._dialog is not None and self._dialog.worker_alive()
-        if previous_alive or (modal is not None and modal is not parent):
-            QTimer.singleShot(_MODAL_RETRY_MS, lambda: self._present(release, parent))
             return
+        # Загрузка может завершиться после закрытия и удаления настроек.
+        if self._dialog is not None:
+            self._dialog.deleteLater()
         self._dialog = UpdateDialog(self._window.config, release,
-                                    updater.auto_update_blocker(), parent)
-        self._dialog.install_ready.connect(self._begin_install)
-        self._dialog.open()
+                                    updater.auto_update_blocker(), self._window)
+        self._dialog.install_ready.connect(lambda staged: self._begin_install(staged, parent))
+        self._dialog.setModal(True)
+        self._dialog.show()
 
-    def _begin_install(self, staged: StagedUpdate) -> None:
+    def _begin_install(self, staged: StagedUpdate, parent=None) -> None:
         """Обычное закрытие программы, затем update_install.finish_pending. Шаги —
         через очередь событий: модальное окно должно успеть закрыться."""
         update_install.request_install(staged)
-        QTimer.singleShot(0, self._close_modal)
+        QTimer.singleShot(0, self, lambda: self._close_modal(parent))
 
-    def _close_modal(self) -> None:
+    def _close_modal(self, parent) -> None:
         modal = QApplication.activeModalWidget()
-        if modal is not None:
+        if (modal is not None and modal is parent and not self._window._locking
+                and not self._window._unlocking and not self._window._closing
+                and screens.primary_screen() is not None):
             modal.reject()
-        QTimer.singleShot(0, self._close_window)
+        QTimer.singleShot(0, self, self._close_window)
 
     def _close_window(self) -> None:
         """Отказ («Вернуться» при несохранённых правках) отменяет установку."""
-        if QApplication.activeModalWidget() is None and self._window.close():
+        if (not self._window._locking and not self._window._unlocking
+                and screens.primary_screen() is not None
+                and QApplication.activeModalWidget() is None and self._window.close()):
             QApplication.quit()
             return
         update_install.cancel_install()
-        theme.themed_info(self._window.config, self._window, "Обновление отменено",
-                          "Программа не закрыта, обновление отменено.",
-                          icon="info")
+        self._notice("Обновление отменено", "Программа не закрыта, обновление отменено.", icon="info")

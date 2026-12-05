@@ -16,6 +16,25 @@ import threading
 import pytest
 
 from hranilka.data.database import Database, StaleSessionError
+from hranilka.core import util
+
+
+def test_fire_closes_child_tasks_in_temporary_loop():
+    finished = []
+
+    async def child():
+        try:
+            await asyncio.Event().wait()
+        finally:
+            finished.append(True)
+
+    async def parent():
+        util.fire(child())
+        await asyncio.sleep(0)
+        return 17
+
+    assert util.fire(parent()) == 17
+    assert finished == [True]
 
 
 @pytest.fixture

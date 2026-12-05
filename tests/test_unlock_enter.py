@@ -2,7 +2,7 @@
 import threading
 
 import pytest
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QCoreApplication, QEvent, Qt
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QDialog
 
@@ -53,3 +53,30 @@ def test_repeated_enter_while_decrypting_keeps_dialog_open(qapp, dialog):
         QTest.keyClick(dialog._field, Qt.Key.Key_Return)
         qapp.processEvents()
     assert dialog.isVisible() and dialog._busy
+
+
+def test_cancel_can_dispose_dialog_before_worker_returns(qapp, pure_config, monkeypatch):
+    from hranilka.ui.dialogs import unlock
+
+    release = threading.Event()
+    workers = []
+    started = threading.Event()
+
+    def unlock_later(*args):
+        workers.append(threading.current_thread())
+        started.set()
+        release.wait(5)
+        return RESULT
+
+    dlg = UnlockDialog(pure_config, b"container")
+    monkeypatch.setattr(unlock, "unlock_with_fallback", unlock_later)
+    dlg._field.setText("test")
+    dlg._attempt()
+    assert started.wait(3)
+    dlg.reject()
+    dlg.deleteLater()
+    QCoreApplication.sendPostedEvents(dlg, QEvent.DeferredDelete)
+    release.set()
+    workers[0].join(3)
+    qapp.processEvents()
+    assert not workers[0].is_alive() and dlg.result_data is None

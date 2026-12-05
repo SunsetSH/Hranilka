@@ -520,7 +520,7 @@ def test_exit_app_clears_clipboard_and_saves_geometry(window, monkeypatch):
     window._finish_ui_state()                      # идемпотентно
 
 
-def test_image_clipboard_cleared_only_if_ours(window):
+def test_image_clipboard_cleared_only_if_ours(window, request):
     from PySide6.QtCore import QMimeData
     from PySide6.QtGui import QImage, QColor
     from hranilka.ui.chrome import copy_mime_protected
@@ -528,6 +528,7 @@ def test_image_clipboard_cleared_only_if_ours(window):
     img = QImage(4, 4, QImage.Format.Format_RGB32)
     img.fill(QColor("red"))
     cb = QApplication.clipboard()
+    request.addfinalizer(cb.clear)
 
     mime = QMimeData()
     mime.setImageData(img)

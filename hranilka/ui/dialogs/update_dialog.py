@@ -143,6 +143,8 @@ class UpdateDialog(ThemedDialog):
                             f"Воспользуйтесь ссылкой выше.")
 
     def reject(self) -> None:
-        # Без подтверждения: окно закрывает и авто-блокировка по простою.
         self._cancel.set()
         super().reject()
+
+    def force_close(self) -> None:
+        self.reject()

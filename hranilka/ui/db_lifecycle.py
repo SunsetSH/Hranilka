@@ -267,12 +267,14 @@ class DbLifecycleMixin:
             # файла перекрывается вводом пароля. Байты берутся лениво, лишь при
             # первой попытке разблокировки (там же всплывёт OSError чтения). На
             # повторной итерации цикла создаётся свежий future.
+            diagnostics.pause_watchdog()
+            if not self._screens.wait_until_available():
+                return False
             reader = self._read_container_async(self.db.db_path)
             dlg = UnlockDialog(self.config, b"", parent)
             dlg.set_container_future(reader)
-            diagnostics.pause_watchdog()     # ввод пароля — не зависание
             logging.info("Запуск: показано окно разблокировки")
-            dlg.exec()
+            dlg.exec_and_dispose()
 
             if dlg.result_data is not None:
                 diagnostics.startup_stage("секрет принят, открытие контейнера")

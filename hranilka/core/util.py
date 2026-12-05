@@ -56,10 +56,6 @@ def fire(coro):
         task = asyncio.ensure_future(coro)
         task.add_done_callback(_report_task_error)
         return task
-    new_loop = asyncio.new_event_loop()
-    try:
-        asyncio.set_event_loop(new_loop)
-        return new_loop.run_until_complete(coro)
-    finally:
-        asyncio.set_event_loop(None)
-        new_loop.close()
+    # При закрытии временного цикла отменяем и дожидаемся дочерних задач,
+    # например предпросмотра галереи, запущенного при загрузке карточки.
+    return asyncio.run(coro)

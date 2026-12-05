@@ -6,11 +6,11 @@ from dataclasses import dataclass
 
 from PySide6.QtWidgets import (QDialog, QWidget, QVBoxLayout, QHBoxLayout, QLabel,
                                QLineEdit, QPushButton, QComboBox, QListWidget,
-                               QListWidgetItem, QLayout, QApplication)
+                               QListWidgetItem, QLayout)
 from PySide6.QtGui import QColor
 from PySide6.QtCore import Qt, QTimer, QRect
 
-from hranilka.ui import sounds
+from hranilka.ui import screens, sounds
 from hranilka.ui.msg_icons import msg_icon
 
 
@@ -331,6 +331,7 @@ class ThemedDialog(QDialog):
 
     def __init__(self, config, parent=None):
         super().__init__(parent)
+        self._last_screen_area = QRect(0, 0, 1280, 720)
         self.config = config
         self.setWindowFlag(Qt.FramelessWindowHint, True)
         self.setStyleSheet(dialog_stylesheet(config))
@@ -364,6 +365,13 @@ class ThemedDialog(QDialog):
         переопределяют метод, чтобы откатить изменения."""
         self.done(QDialog.DialogCode.Rejected)
 
+    def exec_and_dispose(self):
+        """Результат и поля доступны до возврата в цикл событий Qt."""
+        try:
+            return self.exec()
+        finally:
+            self.deleteLater()
+
     def showEvent(self, e):
         super().showEvent(e)
         # Применяем ту же скриншот-защиту, что у главного окна, к диалогу.
@@ -378,7 +386,7 @@ class ThemedDialog(QDialog):
         # формы остаются сжатыми — их sizeHint был посчитан под неактуальный
         # размер. Пересчитываем раскладку один раз, когда событийный цикл
         # освободится и система уже применит финальную геометрию.
-        QTimer.singleShot(0, self._relayout_after_show)
+        QTimer.singleShot(0, self, self._relayout_after_show)
 
     def _relayout_after_show(self):
         """Принудительно пересчитать все вложенные layout'ы под текущую
@@ -393,7 +401,7 @@ class ThemedDialog(QDialog):
             layout.invalidate()
             layout.activate()
         screen = self._available_geometry()
-        target = min(self.sizeHint().height(), self._max_height())
+        target = min(self.sizeHint().height(), self._max_height(screen))
         if target > self.height():
             self.resize(self.width(), target)
         # Окно не должно уходить за нижний край экрана.
@@ -402,19 +410,18 @@ class ThemedDialog(QDialog):
             self.move(self.x(), max(screen.top(), self.y() - overflow))
 
     def _available_geometry(self):
-        """Доступная область экрана. При отсутствии экранов (отключён монитор,
-        блокировка сессии) self.screen() возвращает QObject без геометрии —
-        берём основной экран или безопасный прямоугольник по умолчанию."""
-        screen = self.screen()
-        if not hasattr(screen, "availableGeometry"):
-            screen = QApplication.primaryScreen()
-        if screen is None:
-            return QRect(0, 0, 1280, 720)
-        return screen.availableGeometry()
+        """Для первого показа выбираем монитор родителя, затем монитор диалога."""
+        areas = screens.available_areas()
+        if areas:
+            owner = self.parentWidget()
+            window = self if self.isVisible() or owner is None else owner.window()
+            center = window.frameGeometry().center()
+            self._last_screen_area = next((a for a in areas if a.contains(center)), areas[0])
+        return self._last_screen_area
 
-    def _max_height(self):
+    def _max_height(self, area):
         """Предел высоты при автоподгонке под содержимое."""
-        return self._available_geometry().height()
+        return area.height()
 
     def closeEvent(self, e):
         super().closeEvent(e)
@@ -473,7 +480,7 @@ def themed_info(config, parent, title, text, icon=None):
     _buttons_row(d.body, d, "OK")
     if kind in ("error", "warning"):
         sounds.play(config, "error")
-    d.exec()
+    d.exec_and_dispose()
 
 
 def themed_confirm(config, parent, title, text, icon="question"):
@@ -481,7 +488,7 @@ def themed_confirm(config, parent, title, text, icon="question"):
     d.setWindowTitle(title)
     _message_row(d.body, icon, QLabel(text), 720)
     _buttons_row(d.body, d, "Да", "Нет")
-    return d.exec() == QDialog.Accepted
+    return d.exec_and_dispose() == QDialog.Accepted
 
 
 def themed_input(config, parent, title, label, text=""):
@@ -494,8 +501,8 @@ def themed_input(config, parent, title, label, text=""):
     lay.addWidget(edit)
     _buttons_row(lay, d, "OK", "Отмена")
     edit.returnPressed.connect(d.accept)        # Enter в поле → подтвердить
-    QTimer.singleShot(0, edit.setFocus)         # фокус на поле после показа окна
-    ok = d.exec() == QDialog.Accepted
+    QTimer.singleShot(0, edit, edit.setFocus)
+    ok = d.exec_and_dispose() == QDialog.Accepted
     return edit.text(), ok
 
 
@@ -510,7 +517,7 @@ def themed_combo_choice(config, parent, title, label, options):
     combo.addItems(options)
     lay.addWidget(combo)
     _buttons_row(lay, d, "OK", "Отмена")
-    ok = d.exec() == QDialog.Accepted
+    ok = d.exec_and_dispose() == QDialog.Accepted
     return combo.currentText(), ok
 
 
@@ -537,7 +544,7 @@ def themed_choice(config, parent, title, text, buttons, default_index=-1):
         btn.clicked.connect(lambda checked=False, idx=i: choose(idx))
         row.addWidget(btn)
     lay.addLayout(row)
-    d.exec()
+    d.exec_and_dispose()
     return result["index"]
 
 
@@ -558,7 +565,7 @@ def themed_multiselect(config, parent, title, items, preselected=None):
         lst.addItem(item)
     lay.addWidget(lst)
     _buttons_row(lay, d, "OK", "Отмена")
-    ok = d.exec() == QDialog.Accepted
+    ok = d.exec_and_dispose() == QDialog.Accepted
     chosen = [lst.item(i).data(Qt.UserRole) for i in range(lst.count())
               if lst.item(i).checkState() == Qt.Checked]
     return chosen, ok

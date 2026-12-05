@@ -18,7 +18,7 @@ from PySide6.QtCore import (Qt, QEvent, QDateTime, QByteArray, QMimeData, QTimer
                             QPoint, QSignalBlocker)
 from PySide6.QtGui import QKeySequence
 
-from hranilka.ui import sounds, theme
+from hranilka.ui import screens, sounds, theme
 from hranilka.core import shortcuts
 from hranilka.data.database import VaultConflictError
 
@@ -125,6 +125,7 @@ class WindowChromeMixin:
     def _on_session_event(self):
         """Блокировка сессии Windows / уход в сон → авто-блокировка (S10).
         Выключено по умолчанию (config lock_on_session_lock)."""
+        self._settings_pending = False
         try:
             enabled = bool(self.config.get("lock_on_session_lock", False))
         except Exception:                                   # noqa: BLE001
@@ -171,13 +172,10 @@ class WindowChromeMixin:
         (монитор отключили / сменился DPI) — вернуть окно в центр основного
         экрана, при необходимости ужав до его размеров (L-13)."""
         frame = self.frameGeometry()
-        if any(s.availableGeometry().intersects(frame)
-               for s in QApplication.screens()):
+        areas = screens.available_areas()
+        if not areas or any(area.intersects(frame) for area in areas):
             return
-        screen = QApplication.primaryScreen()
-        if screen is None:
-            return
-        avail = screen.availableGeometry()
+        avail = areas[0]
         self.resize(min(self.width(), avail.width()),
                     min(self.height(), avail.height()))
         geo = self.frameGeometry()
@@ -258,6 +256,10 @@ class WindowChromeMixin:
                         QEvent.Type.MouseButtonPress, QEvent.Type.Wheel)
 
     def eventFilter(self, obj, ev):
+        if ev.type() == QEvent.Type.ToolTip and self._screens.suppress_tooltip():
+            return True
+        if obj is self and ev.type() == QEvent.Type.WindowUnblocked and self._settings_pending:
+            QTimer.singleShot(0, self, self._resume_settings)
         # Активность в любом окне программы (главное, настройки, диалоги)
         # сбрасывает счётчик простоя. Пока идёт повторная разблокировка —
         # активность не учитываем (иначе ввод пароля «продлевал» бы сессию).
@@ -366,6 +368,7 @@ class WindowChromeMixin:
         return QApplication.activeModalWidget() in (None, self)
 
     def _lock_screen(self):
+        self._settings_pending = False
         if self._locking or self._closing:
             return
         # H6-05: откладываем авто-блокировку при несохранённых правках ТОЛЬКО в
@@ -655,6 +658,7 @@ class WindowChromeMixin:
         мог бы быть отклонён, а SystemExit — потерян. Останавливаем таймеры,
         поток записи, executor БД, снимаем instance-lock (все шаги идемпотентны) и
         просим QApplication выйти."""
+        self._settings_pending = False
         self._closing = True
         self._idle_timer.stop()
         self._lock_ui_snapshot = None

@@ -3,7 +3,7 @@ dialogs.py, этап 4)."""
 import logging
 import threading
 
-from PySide6.QtCore import Qt, QTimer, Signal
+from PySide6.QtCore import QObject, Qt, QTimer, Signal, Slot
 from PySide6.QtWidgets import (QApplication, QCheckBox, QDialog, QFileDialog,
                                QHBoxLayout, QLabel, QLineEdit, QListWidget,
                                QListWidgetItem, QProgressBar, QPushButton)
@@ -60,7 +60,7 @@ def pick_backup(config, parent):
             d.accept()
     browse_btn.clicked.connect(do_browse)
 
-    if d.exec() != QDialog.Accepted:
+    if d.exec_and_dispose() != QDialog.Accepted:
         return None
     if chosen["path"]:
         return chosen["path"]
@@ -84,6 +84,10 @@ def unlock_with_fallback(container: bytes, secret: str, is_recovery: bool):
         return cs.unlock(container, stripped, is_recovery=False)
 
 
+class _UnlockResult(QObject):
+    finished = Signal(int, object, object)
+
+
 class UnlockDialog(ThemedDialog):
     """Окно ввода мастер-пароля при запуске / после автоблокировки.
 
@@ -92,10 +96,9 @@ class UnlockDialog(ThemedDialog):
 
     Разблокировка (Argon2id + расшифровка всего контейнера) — тяжёлый CPU,
     выполняется в фоновом потоке (H-09): результат приходит queued-сигналом
-    _unlock_done, ввод на время заблокирован, поколение _gen отсекает
+    finished, ввод на время заблокирован, поколение _gen отсекает
     устаревший результат после закрытия диалога."""
 
-    _unlock_done = Signal(int, object, object)   # gen, result_data, exception
 
     def __init__(self, config, container: bytes = b"", parent=None):
         super().__init__(config, parent)
@@ -115,7 +118,10 @@ class UnlockDialog(ThemedDialog):
         self._busy = False            # фоновая разблокировка в работе
         self._pasted_secret: str | None = None   # текст, вставленный из буфера
         self._gen = 0                 # поколение попытки (см. reject)
-        self._unlock_done.connect(self._on_unlock_done)
+        # Поток удерживает отправителя до завершения расчёта. Если диалог
+        # уже удалён, Qt сам отключит его слот.
+        self._result_signal = _UnlockResult()
+        self._result_signal.finished.connect(self._on_unlock_done)
 
         lay = self.body
         lay.addWidget(QLabel("Введите мастер-пароль для доступа к базе:"))
@@ -166,7 +172,7 @@ class UnlockDialog(ThemedDialog):
         lay.addLayout(row)
 
         self._field.returnPressed.connect(self._attempt)
-        QTimer.singleShot(0, self._field.setFocus)
+        QTimer.singleShot(0, self._field, self._field.setFocus)
 
     def set_container_future(self, future):
         """Отдать диалогу ЕЩЁ НЕ завершённое чтение файла-контейнера (M7-06).
@@ -267,7 +273,7 @@ class UnlockDialog(ThemedDialog):
         restore_btn.clicked.connect(do_restore)
         reset_btn.clicked.connect(do_reset)
         cancel_btn.clicked.connect(d.reject)
-        d.exec()
+        d.exec_and_dispose()
 
     def _pick_backup(self, parent):
         return pick_backup(self.config, parent)
@@ -298,13 +304,15 @@ class UnlockDialog(ThemedDialog):
         # Argon2id + расшифровка контейнера — тяжёлый CPU: в фоновый поток (H-09).
         # Кнопка «Выход» остаётся доступной; поздний результат отсекается по _gen.
         self._set_busy(True)
-        gen, container, done = self._gen, self._container, self._unlock_done
+        gen, container, result_signal = self._gen, self._container, self._result_signal
 
         def work():
             try:
-                done.emit(gen, unlock_with_fallback(container, secret, is_rec), None)
+                result = unlock_with_fallback(container, secret, is_rec)
             except Exception as e:       # noqa: BLE001 — классифицируется в GUI-потоке
-                done.emit(gen, None, e)
+                result_signal.finished.emit(gen, None, e)
+            else:
+                result_signal.finished.emit(gen, result, None)
 
         threading.Thread(target=work, daemon=True, name="unlock-kdf").start()
 
@@ -318,6 +326,7 @@ class UnlockDialog(ThemedDialog):
         self._progress.setVisible(busy)
         self._err.setText("Расшифровка…" if busy else "")
 
+    @Slot(int, object, object)
     def _on_unlock_done(self, gen: int, result, error):
         if gen != self._gen:
             return                       # устаревший результат: диалог закрыт/перезапущен

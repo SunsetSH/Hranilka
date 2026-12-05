@@ -309,7 +309,7 @@ class SettingsSecurityMixin:
         row.addWidget(ok); row.addWidget(cancel)
         lay.addLayout(row)
         edit.returnPressed.connect(d.accept)
-        QTimer.singleShot(0, edit.setFocus)
+        QTimer.singleShot(0, edit, edit.setFocus)
         if d.exec() != QDialog.Accepted:
             return None
         if with_recovery:
@@ -405,7 +405,7 @@ class SettingsSecurityMixin:
             d.accept()
         ok.clicked.connect(try_ok)
         e2.returnPressed.connect(try_ok)
-        QTimer.singleShot(0, e1.setFocus)
+        QTimer.singleShot(0, e1, e1.setFocus)
         if d.exec() != QDialog.Accepted:
             return None
         return e1.text()

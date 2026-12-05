@@ -442,7 +442,7 @@ def test_export_all_passes_show_servers(window):
                     show_fin=True, show_servers=False):
             captured["show_servers"] = show_servers
 
-        def exec(self):
+        def exec_and_dispose(self):
             pass
 
     import hranilka.ui.main_window as main

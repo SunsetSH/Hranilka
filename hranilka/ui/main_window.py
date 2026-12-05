@@ -15,6 +15,7 @@ from hranilka.services import backup as bk
 from hranilka.core.config import Config
 from hranilka.data.database import Database, VaultConflictError
 from hranilka.ui.status_panels import StatusPanels
+from hranilka.ui import screens
 from hranilka.ui.vault_controller import VaultController
 from hranilka.ui.chrome import WindowChromeMixin
 from hranilka.ui.shortcuts_mixin import ShortcutsMixin
@@ -45,6 +46,15 @@ class MainWindow(WindowChromeMixin, ShortcutsMixin, ServerCardMixin, FinCardMixi
 
     def __init__(self):
         super().__init__()
+        app = QApplication.instance()
+        self._settings_pending = False
+        self._unlocking = True  # До открытия базы работают только защита подсказок и ввод пароля.
+        self._screens = screens.ScreenMonitor(app, self)
+        app.installEventFilter(self)
+        if screens.primary_screen() is None:
+            diagnostics.pause_watchdog()
+            if not self._screens.wait_until_available():
+                raise StartupAborted(0, "приложение закрыто в ожидании экрана")
         self.config = Config()
         self.setWindowTitle("ХРАНИЛКА")
         self.setWindowFlag(Qt.FramelessWindowHint, True)
@@ -139,9 +149,7 @@ class MainWindow(WindowChromeMixin, ShortcutsMixin, ServerCardMixin, FinCardMixi
         self._closing = False     # True, пока closeEvent завершает работу с БД
         # Глобальный учёт активности: любое действие пользователя в любом окне
         # программы (включая настройки и диалоги) сбрасывает счётчик простоя.
-        app = QApplication.instance()
-        if app is not None:
-            app.installEventFilter(self)
+        self._screens.changed.connect(self._resume_settings, Qt.QueuedConnection)
 
         self.setup_ui()
         self.apply_config()
@@ -152,9 +160,9 @@ class MainWindow(WindowChromeMixin, ShortcutsMixin, ServerCardMixin, FinCardMixi
 
         # Обучение при первом запуске — после старта event loop (окно уже
         # видимо, разблокировка БД завершена выше по __init__).
-        QTimer.singleShot(0, self._maybe_show_welcome)
+        QTimer.singleShot(0, self, self._maybe_show_welcome)
         self._updates = UpdateController(self)
-        QTimer.singleShot(0, self._updates.on_startup)
+        QTimer.singleShot(0, self._updates, self._updates.on_startup)
 
     @classmethod
     def create(cls) -> "Optional[MainWindow]":
@@ -178,7 +186,10 @@ class MainWindow(WindowChromeMixin, ShortcutsMixin, ServerCardMixin, FinCardMixi
         последовательности повесил бы qasync-цикл и тесты с processEvents.
         Повторный показ — из настроек (Поведение → «Показать обучение»)."""
         from hranilka.ui import welcome as ui_welcome
-        if not ui_welcome.should_show(self.config):
+        if self._closing or not ui_welcome.should_show(self.config):
+            return
+        if self._unlocking or self._locking or screens.primary_screen() is None:
+            QTimer.singleShot(1000, self, self._maybe_show_welcome)
             return
         self.config.set("welcome_shown", True)
         self.config.save()
@@ -342,6 +353,7 @@ class MainWindow(WindowChromeMixin, ShortcutsMixin, ServerCardMixin, FinCardMixi
         return True
 
     def closeEvent(self, event):
+        self._settings_pending = False
         # Записи с несохранёнными правками — типизированный подсчёт и три
         # варианта: сохранить и выйти / выйти без сохранения / вернуться.
         unsaved = self._unsaved_keys()
@@ -809,10 +821,28 @@ class MainWindow(WindowChromeMixin, ShortcutsMixin, ServerCardMixin, FinCardMixi
         уже ПОСЛЕ подтверждения параметров (см. ExportDialog._run_export)."""
         ExportDialog(self.config, self.db, None, None, "Вся база", self,
                      show_fin=self.config.get("show_fin_instruments", False),
-                     show_servers=self.config.get("show_servers", False)).exec()
+                     show_servers=self.config.get("show_servers", False)).exec_and_dispose()
 
     def open_settings(self):
+        if self._locking or self._unlocking or self._closing or QApplication.activeModalWidget():
+            return
+        if screens.primary_screen() is None:
+            self._settings_pending = True
+            return
+        self._settings_pending = False
         dialog = SettingsDialog(self.config, self)
+        try:
+            self._run_settings_dialog(dialog)
+        finally:
+            # Подключение БД тоже может завершиться ошибкой до первого done().
+            self.config.end_preview()
+            dialog.deleteLater()
+
+    def _resume_settings(self):
+        if self._settings_pending:
+            self.open_settings()
+
+    def _run_settings_dialog(self, dialog):
         dialog.set_db_path(self.db.db_path)
         dialog.set_db(self.db)
         # Привилегированные операции (шифрование/бэкап/восстановление) — только
@@ -829,6 +859,10 @@ class MainWindow(WindowChromeMixin, ShortcutsMixin, ServerCardMixin, FinCardMixi
         # запрашивает её и показывает результат (см. _restore_from_backup).
         dialog.set_restore_handler(self._restore_from_backup)
         dialog.set_update_checker(self._updates.check_now)
+        if screens.primary_screen() is None:
+            self._settings_pending = True
+            dialog.force_close()
+            return
         dialog.exec()
         self.flush_appearance()             # отложенный предпросмотр — до конца
         if dialog.delete_all_confirmed:     # публичное свойство (L-10)
@@ -846,7 +880,7 @@ class MainWindow(WindowChromeMixin, ShortcutsMixin, ServerCardMixin, FinCardMixi
             title = node["name"]
         ExportDialog(self.config, self.db, node["type"], node["id"], title, self,
                      show_fin=self.config.get("show_fin_instruments", False),
-                     show_servers=self.config.get("show_servers", False)).exec()
+                     show_servers=self.config.get("show_servers", False)).exec_and_dispose()
 
     def open_selected_export(self, nodes):
         """Открыть обычный диалог экспорта для нескольких узлов дерева."""
@@ -858,7 +892,7 @@ class MainWindow(WindowChromeMixin, ShortcutsMixin, ServerCardMixin, FinCardMixi
             self.config, self.db, None, None, title, self,
             show_fin=self.config.get("show_fin_instruments", False),
             show_servers=self.config.get("show_servers", False),
-            selected_nodes=selected_nodes).exec()
+            selected_nodes=selected_nodes).exec_and_dispose()
 
     def _update_bin_button(self):
         """Синхронизирует кнопку корзины в заголовке с числом аккаунтов в
@@ -871,7 +905,7 @@ class MainWindow(WindowChromeMixin, ShortcutsMixin, ServerCardMixin, FinCardMixi
 
     def open_bin(self):
         dlg = RecycleBinDialog(self.config, self.db, self)
-        dlg.exec()
+        dlg.exec_and_dispose()
         if dlg.changed:
             self._reload_tree()
             self._update_bin_button()
